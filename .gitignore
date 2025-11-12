@@ -2,3 +2,6 @@ model/
 dataset_regression/
 data/
 .ipynb_checkpoints/
+.vscode/
+__pycache__/
+conf_gnn/
