@@ -418,13 +418,44 @@ def main(args):
             num_features = dataset.num_features
         if (os.path.exists(model_checkpoint)) and (not args.retrain):
             print('loading saved base model...')
-            model = torch.load(model_checkpoint, map_location = device)
-            model, data = model.to(device), data.to(device)
-            model.eval()
-            pred = model(data.x, data.edge_index)
-            best_model = model
-            best_pred = pred
-        else:
+            # PyTorch 2.6+ changed weights_only default and checkpoint format.
+            # Use pickle's compatibility mode for older checkpoints.
+            import pickle
+            with open(model_checkpoint, 'rb') as f:
+                # Set pickle to use older protocol for backward compatibility
+                try:
+                    model = torch.load(f, map_location=device, weights_only=False, pickle_module=pickle)
+                except Exception as e:
+                    # If that fails, create fresh model and load state_dict only
+                    print(f'Warning: Could not load full model pickle ({e}). Attempting state_dict load...')
+                    model = GNN(num_features, args.hidden_channels, output_dim, args.model, args.heads, args.aggr)
+                    f.seek(0)  # Reset file pointer
+                    try:
+                        checkpoint = torch.load(f, map_location=device, weights_only=False)
+                        if isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
+                            model.load_state_dict(checkpoint['state_dict'])
+                        elif hasattr(checkpoint, 'state_dict'):
+                            model.load_state_dict(checkpoint.state_dict())
+                        else:
+                            # checkpoint is the model itself but loading failed, reconstruct from scratch
+                            print('Could not recover checkpoint. Training from scratch instead.')
+                            model = None
+                    except Exception as inner_e:
+                        print(f'State dict load also failed ({inner_e}). Training from scratch.')
+                        model = None
+            
+            if model is not None:
+                model, data = model.to(device), data.to(device)
+                model.eval()
+                pred = model(data.x, data.edge_index)
+                best_model = model
+                best_pred = pred
+            else:
+                # Fallback: train from scratch (will continue to training block below)
+                pass
+        
+        # Train from scratch if: no checkpoint exists, retrain requested, or loading failed
+        if (not os.path.exists(model_checkpoint)) or args.retrain or ('best_model' not in locals()):
             print('training base model from scratch...')
             model = GNN(num_features, args.hidden_channels, output_dim, args.model, args.heads, args.aggr)    
 
@@ -489,20 +520,20 @@ def main(args):
         
         elif args.conf_correct_model == 'mcdropout':
             pred_all = []
-            model.train()
+            best_model.train()
             for i in tqdm(range(1000)):
-                pred_all.append(model(data.x, data.edge_index).detach().cpu().numpy())
-            model.eval()
+                pred_all.append(best_model(data.x, data.edge_index).detach().cpu().numpy())
+            best_model.eval()
             
             pred_all = [i[:,0] for i in pred_all]
             pred_mcdropout = np.vstack([np.mean(pred_all, axis = 0), np.quantile(pred_all, q = alpha/2, axis = 0), np.quantile(pred_all, q = 1-alpha/2, axis = 0)]).T
             result_this_run['conf_gnn']['Raw'] = run_conformal_regression(pred_mcdropout, data, n, alpha, score = 'qr', calib_eval = False)
         elif args.conf_correct_model == 'mcdropout_std':
             pred_all = []
-            model.train()
+            best_model.train()
             for i in tqdm(range(1000)):
-                pred_all.append(model(data.x, data.edge_index).detach().cpu().numpy())
-            model.eval()
+                pred_all.append(best_model(data.x, data.edge_index).detach().cpu().numpy())
+            best_model.eval()
             
             pred_all = [i[:,0] for i in pred_all]
             std = np.std(pred_all, axis = 0)
@@ -520,7 +551,7 @@ def main(args):
             #print('Use calibration model...')
             if task == 'regression':
                 raise ValueError('Unavailable for regression task...')
-            model_to_correct = copy.deepcopy(model)
+            model_to_correct = copy.deepcopy(best_model)
             if args.calibrator == 'TS':
                 temp_model = TS(model_to_correct, device)
             elif args.calibrator == 'VS':
@@ -544,7 +575,7 @@ def main(args):
             
             
         else:    
-            model_to_correct = copy.deepcopy(model)
+            model_to_correct = copy.deepcopy(best_model)
             if args.conf_correct_model == 'gnn':
                 confmodel = ConfGNN(model_to_correct, data, args, num_conf_layers, base_model, output_dim, task).to(args.device)
             elif args.conf_correct_model == 'mlp':
