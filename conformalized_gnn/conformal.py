@@ -152,6 +152,7 @@ def run_conformal_classification(pred, data, n, alpha, score = 'aps',
         return np.mean(cov_all), np.mean(eff_all)
 
 def run_conformal_regression(pred, data, n, alpha, calib_eval = False, validation_set = False, use_additional_calib = False, return_prediction_sets = False, calib_fraction = 0.5, score = 'cqr'): 
+    # First Conformal Regression calling calib_eval is false
     if calib_eval:
         n_base = int(n * (1-calib_fraction))
     else:
@@ -161,7 +162,8 @@ def run_conformal_regression(pred, data, n, alpha, calib_eval = False, validatio
         pred = pred.detach().cpu().numpy()
     except:
         pass
-                     
+
+    # Validation Shape is false also in first run
     if validation_set:
         smx = pred[data.valid_mask]
         labels = data.y[data.valid_mask].detach().cpu().numpy().reshape(-1)
@@ -186,6 +188,7 @@ def run_conformal_regression(pred, data, n, alpha, calib_eval = False, validatio
         idx = np.array([1] * n_base + [0] * (labels.shape[0]-n_base)) > 0
         np.random.seed(k)
         np.random.shuffle(idx)
+        # In Data type of graph, calibration labels and validation labels are separated by idx
         if return_prediction_sets:
             idx_all.append(idx)
         cal_labels, val_labels = labels[idx], labels[~idx]

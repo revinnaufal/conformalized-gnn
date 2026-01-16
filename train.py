@@ -20,6 +20,53 @@ from conformalized_gnn.model import GNN, ConfGNN, ConfMLP
 from conformalized_gnn.calibrator import TS, VS, ETS, CaGCN, GATS
 from conformalized_gnn.conformal import run_conformal_classification, run_conformal_regression
 
+# Tracking helper functions
+def compute_adjustment_metrics(scores, adjust_scores, labels, task='classification'):
+    """Compare base vs adjusted predictions"""
+    if task == 'classification':
+        base_pred = scores.argmax(dim=1)
+        adj_pred = adjust_scores.argmax(dim=1)
+        base_acc = (base_pred == labels).float().mean()
+        adj_acc = (adj_pred == labels).float().mean()
+        
+        return {
+            'base_accuracy': base_acc.item(),
+            'adjusted_accuracy': adj_acc.item(),
+            'accuracy_improvement': (adj_acc - base_acc).item(),
+            'prediction_changes': (base_pred != adj_pred).float().mean().item()
+        }
+    else:  # regression
+        # For quantile regression, use first column (mean/median prediction)
+        if scores.dim() > 1 and scores.shape[1] > 1:
+            scores_mean = scores[:, 0:1]
+            adjust_scores_mean = adjust_scores[:, 0:1]
+        else:
+            scores_mean = scores.reshape(-1, 1) if scores.dim() == 1 else scores
+            adjust_scores_mean = adjust_scores.reshape(-1, 1) if adjust_scores.dim() == 1 else adjust_scores
+        
+        mse_base = F.mse_loss(scores_mean, labels)
+        mse_adj = F.mse_loss(adjust_scores_mean, labels)
+        mae_base = F.l1_loss(scores_mean, labels)
+        mae_adj = F.l1_loss(adjust_scores_mean, labels)
+        
+        return {
+            'base_mse': mse_base.item(),
+            'adjusted_mse': mse_adj.item(),
+            'base_mae': mae_base.item(),
+            'adjusted_mae': mae_adj.item(),
+            'mse_improvement': (mse_base - mse_adj).item()
+        }
+
+def track_adjustment_magnitude(scores, adjust_scores):
+    """How much are adjustments changing predictions?"""
+    diff = torch.abs(adjust_scores - scores).mean(dim=1)
+    return {
+        'mean_adjustment': diff.mean().item(),
+        'max_adjustment': diff.max().item(),
+        'std_adjustment': diff.std().item(),
+        'pct_significant_changes': (diff > diff.mean()).float().mean().item()
+    }
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--dataset', type=str, default='county_education_2012', choices = ['Cora_ML_CF', 'CiteSeer_CF', 'DBLP_CF', 'PubMed_CF', 'Amazon-Computers', 'Amazon-Photo', 'Coauthor-CS', 'Coauthor-Physics', 'Anaheim', 'ChicagoSketch', 'county_education_2012', 'county_election_2016', 'county_income_2012', 'county_unemployment_2012', 'twitch_PTBR'])
 parser.add_argument('--hidden_channels', type=int, default=16)
@@ -390,11 +437,23 @@ def main(args):
     num_conf_layers = args.confgnn_num_layers
     base_model = args.confgnn_base_model
     optimal_examine_res = {}
-    tau2res = {}    
+    tau2res = {}   
+
+    # Start the process 
     for run in tqdm(range(args.num_runs)):
         if args.optimal_examine:
             run = 4242
         result_this_run = {}
+        
+        # Initialize tracking for this run
+        adjustment_history = {
+            'epochs': [],
+            'base_accuracy': [],
+            'adjusted_accuracy': [],
+            'accuracy_improvements': [],
+            'mean_adjustments': [],
+            'prediction_changes': []
+        }
 
         if args.quantile:
             if args.alpha == 0.1:
@@ -420,7 +479,6 @@ def main(args):
             print('loading saved base model...')
             # PyTorch 2.6+ changed weights_only default and checkpoint format.
             # Use pickle's compatibility mode for older checkpoints.
-            import pickle
             with open(model_checkpoint, 'rb') as f:
                 # Set pickle to use older protocol for backward compatibility
                 try:
@@ -483,15 +541,18 @@ def main(args):
                     best_pred = pred
                 if args.quantile:
                     if args.verbose:
-                        log(Epoch=epoch, Loss=loss, Train=train_acc, Val=val_acc, Calib_Test=tmp_test_calib_acc, upper=upper, lower=lower, mse=mse)
+                        if epoch % 200 == 0:
+                            log(Epoch=epoch, Loss=loss, Train=train_acc, Val=val_acc, Calib_Test=tmp_test_calib_acc, upper=upper, lower=lower, mse=mse)
 
                 else:
                     if args.verbose:
-                        log(Epoch=epoch, Loss=loss, Train=train_acc, Val=val_acc, Calib_Test=tmp_test_calib_acc)
+                        if epoch % 200 == 0:
+                            log(Epoch=epoch, Loss=loss, Train=train_acc, Val=val_acc, Calib_Test=tmp_test_calib_acc)
 
             torch.save(best_model, model_checkpoint)
             pred = best_pred
         
+        # Why Size Loss of the first test is False?
         (train_acc, val_acc, test_acc), _ = test(best_model, data, alpha, tau, target_size, size_loss = False)
         
         result_this_run['gnn'] = {}
@@ -505,6 +566,7 @@ def main(args):
             pred = np.vstack([mu, mu-1.96 * pred_std,mu+1.96 * pred_std]).T        
         
         if task == 'regression':
+            # Return Coverage and Efficiency
             result_this_run['gnn']['CQR'] = run_conformal_regression(pred, data, n, alpha, calib_eval = False)
         else:
             result_this_run['gnn']['APS'] = run_conformal_classification(pred, data, n, alpha, score = 'aps', calib_eval = False)
@@ -640,7 +702,7 @@ def main(args):
                     np.random.shuffle(train_idx)
                     train_train_idx = train_idx[:int(len(train_idx)/2)]
                     train_calib_idx = train_idx[int(len(train_idx)/2):]
-                    train_test_idx = train_train_idx
+                    train_test_idx = train_train_idx # use train_train as test in this case, why?
 
                 confmodel.train()
                 optimizer.zero_grad()
@@ -688,7 +750,6 @@ def main(args):
                                       'run_' + str(run) + '_train_upper_test': torch.mean(upper_test).item(),
                                       'run_' + str(run) + '_train_lower_deviate_loss': lower_deviate_loss.item(),
                                       'run_' + str(run) + '_train_upper_deviate_loss': upper_deviate_loss.item(),
-                                       
                                       })
                     if args.conftr:
                         if epoch <= 1000:
@@ -766,7 +827,8 @@ def main(args):
 
                 optimizer.step()
                 if args.verbose:
-                    log(Epoch = epoch, Prediction_loss = pred_loss.item(), size_loss = size_loss.item())
+                    if epoch % 200 == 0:
+                        log(Epoch = epoch, Prediction_loss = pred_loss.item(), size_loss = size_loss.item())
                 loss = float(loss)
                 pred_loss_hist.append(pred_loss.item())
                 size_loss_hist.append(size_loss.item())
@@ -780,6 +842,33 @@ def main(args):
                     
                 if args.wandb:
                     wandb.log({'run_' + str(run) + '_eff_valid': eff_valid})
+                
+                # Track adjustment metrics per epoch
+                if confmodel is not None:
+                    with torch.no_grad():
+                        confmodel.eval()
+                        adjust_scores, base_scores = confmodel(data.x, data.edge_index)
+                        
+                        # Compute metrics on validation set
+                        val_idx = np.where(data.valid_mask)[0]
+                        adjustment_metrics = compute_adjustment_metrics(
+                            base_scores[val_idx], 
+                            adjust_scores[val_idx], 
+                            data.y[val_idx], 
+                            task
+                        )
+                        magnitude_metrics = track_adjustment_magnitude(
+                            base_scores[val_idx], 
+                            adjust_scores[val_idx]
+                        )
+                        
+                        # Log to tracking dict
+                        adjustment_history['epochs'].append(epoch)
+                        adjustment_history['base_accuracy'].append(adjustment_metrics.get('base_accuracy', 0))
+                        adjustment_history['adjusted_accuracy'].append(adjustment_metrics.get('adjusted_accuracy', 0))
+                        adjustment_history['accuracy_improvements'].append(adjustment_metrics.get('accuracy_improvement', 0))
+                        adjustment_history['mean_adjustments'].append(magnitude_metrics['mean_adjustment'])
+                        adjustment_history['prediction_changes'].append(adjustment_metrics.get('prediction_changes', 0))
                     
                 val_size_loss_hist.append(size_loss)
                 if args.conftr:
@@ -795,6 +884,9 @@ def main(args):
                         best_pred = pred    
 
             result_this_run['conf_gnn'] = {}
+            
+            # Save adjustment history for this run
+            result_this_run['adjustment_history'] = adjustment_history
             
             if task == 'regression':
                 result_this_run['conf_gnn']['CQR'] = run_conformal_regression(best_pred, data, n, alpha, calib_eval = args.conftr_calib_holdout, calib_fraction = args.calib_fraction)
@@ -812,6 +904,18 @@ def main(args):
             return optimal_examine_res
         tau2res[run] = result_this_run
         print('Finished training this run!')
+    
+    # Aggregate metrics across all runs
+    if len(tau2res) > 0:
+        all_adjustments = [run_data['adjustment_history']['mean_adjustments'] 
+                           for run_data in tau2res.values() 
+                           if 'adjustment_history' in run_data]
+        if all_adjustments:
+            avg_adjustment = np.mean([item for sublist in all_adjustments for item in sublist])
+            print(f"Average adjustment magnitude across all runs: {avg_adjustment:.4f}")
+    
+    print("Base CQR:", result_this_run['gnn']['CQR'])
+    print("Corrected CQR:", result_this_run['conf_gnn']['CQR'])
       
     if not os.path.exists('./pred'):
         os.mkdir('./pred')

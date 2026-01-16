@@ -5,3 +5,8 @@ data/
 .vscode/
 __pycache__/
 conf_gnn/
+
+datasets/
+fig/
+modelx/
+pred/
